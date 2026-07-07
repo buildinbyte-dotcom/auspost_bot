@@ -220,18 +220,23 @@ export default function KoalaMascot({
     viewModelInstance
   );
 
-  // NOTE: the `wave` and `tap` triggers are intentionally NOT wired. Their
-  // clips in the current .riv export carry layout keyframes that snap the
-  // whole scene (room shrinks/drops, koala jumps) — the "Koala-1 has
-  // animation keyframes" issue flagged in KOALA_RIVE_APP_HANDOFF.md. Once
-  // the designer removes those keys, bind them here and fire on greeting /
-  // tap. Until then, liveliness comes from EngagedIdle, blinks and mouth.
+  // Liveliness comes from two clean clips in the current .riv export:
+  //  • attract_loop (engaged=false) → continuous head movement while idle
+  //  • wave (trigger) → an arm-wave greeting fired on load + periodically
+  // We switch to the calmer EngagedIdle (engaged=true) while Kody speaks so
+  // the lip-sync reads cleanly. `tap` stays unwired (still zooms the scene).
+  const { trigger: fireWave } = useViewModelInstanceTrigger(
+    'wave',
+    viewModelInstance
+  );
 
   /* ── Refs ────────────────────────────────────────────────────────── */
 
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const mouthTimeoutRef = useRef<number | null>(null);
   const blinkTimeoutRef = useRef<number | null>(null);
+  const hasWavedRef = useRef(false);
+  const idleWaveRef = useRef<number | null>(null);
 
   /* ── Cleanup helper ──────────────────────────────────────────────── */
 
@@ -279,13 +284,14 @@ export default function KoalaMascot({
     };
   }, [rive]);
 
-  /* ── Engaged idle: koala is front-and-centre during a session ─────── */
+  /* ── Body state: attract_loop when idle, EngagedIdle while speaking ── */
 
   useEffect(() => {
-    if (setEngaged) {
-      setEngaged(true);
-    }
-  }, [setEngaged]);
+    if (!setEngaged) return;
+    // engaged=false → attract_loop (continuous head movement);
+    // engaged=true → EngagedIdle (calmer, steadier for lip-sync).
+    setEngaged(isSpeaking);
+  }, [setEngaged, isSpeaking]);
 
   /* ── Random blinks — natural interval, sparser while speaking ─────── */
 
@@ -325,6 +331,49 @@ export default function KoalaMascot({
       }
     };
   }, [fireBlink, isSpeaking]);
+
+  /* ── Wave once shortly after load ────────────────────────────────── */
+
+  useEffect(() => {
+    if (fireWave && !hasWavedRef.current) {
+      hasWavedRef.current = true;
+      const id = window.setTimeout(() => fireWave(), 1000);
+      return () => window.clearTimeout(id);
+    }
+  }, [fireWave]);
+
+  /* ── Idle head movement: periodic waves (paused while speaking) ───── */
+
+  useEffect(() => {
+    if (!fireWave) return;
+
+    // Don't wave over the top of speech.
+    if (isSpeaking) {
+      if (idleWaveRef.current !== null) {
+        window.clearTimeout(idleWaveRef.current);
+        idleWaveRef.current = null;
+      }
+      return;
+    }
+
+    const scheduleIdleWave = () => {
+      // Wave every 8-14s while idle so the koala moves between blinks.
+      const delay = 8000 + Math.random() * 6000;
+      idleWaveRef.current = window.setTimeout(() => {
+        fireWave();
+        scheduleIdleWave();
+      }, delay);
+    };
+
+    scheduleIdleWave();
+
+    return () => {
+      if (idleWaveRef.current !== null) {
+        window.clearTimeout(idleWaveRef.current);
+        idleWaveRef.current = null;
+      }
+    };
+  }, [fireWave, isSpeaking]);
 
   /* ── Idle engagement: playful mouth wiggles ──────────────────────── */
 
