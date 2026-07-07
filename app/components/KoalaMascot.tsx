@@ -1,59 +1,146 @@
 'use client';
 
-import { useEffect, useRef, useCallback } from 'react';
+import { useEffect, useRef, useCallback, useState } from 'react';
 import {
   useRive,
   useViewModel,
   useViewModelInstance,
   useViewModelInstanceBoolean,
-  useViewModelInstanceNumber,
+  useViewModelInstanceEnum,
   useViewModelInstanceTrigger,
   Layout,
   Fit,
-  Alignment,
+  EventType,
 } from '@rive-app/react-webgl2';
 
-const STATE_MACHINE_NAME = 'Koala_StateMachine';
+const ARTBOARD_NAME = 'Koala-new';
+const STATE_MACHINE_NAME = 'State Machine 1';
 
-/* ── Mouth shape mapping ─────────────────────────────────────────────────
-   mouth_index  →  Rive state
-   0            →  M0_rest      (space, pause, punctuation)
-   1            →  M1_MBP       (m, b, p — closed lips)
-   2            →  M2_small     (all other consonants)
-   3            →  M3_A         (a — big open)
-   4            →  M4_E         (e, i, y — wide)
-   5            →  M5_O         (o, u, w — round)
-   ─────────────────────────────────────────────────────────────────────── */
+/* ── Full-body artboard sizing ───────────────────────────────────────────
+   The artboard's design size is 1116x1175, which crops the koala at the
+   waist (the rig extends to ~2200 design units, feet and all). With
+   Fit.Layout the artboard is resized at runtime; the scene's layout
+   constraints stretch the room background while the koala stays pinned
+   top-centre — so a tall-enough artboard reveals the full body.
 
-function charToMouthIndex(char: string): number {
-  const c = char.toLowerCase();
+   The react runtime recomputes the artboard on every canvas resize as
+   canvasAttrPx / (dpr * layoutScaleFactor) = cssSize / layoutScaleFactor.
+   We keep layoutScaleFactor in sync with the wrapper's CSS size so that
+   formula always yields a full-body artboard (height FULL_BODY_HEIGHT),
+   and we set the artboard dimensions with the same math ourselves so the
+   result is correct regardless of effect ordering. */
 
-  // rest / pause
-  if (c === ' ' || c === '.' || c === ',' || c === '!' || c === '?' || c === '\n' || c === '-' || c === ':' || c === ';') {
-    return 0;
-  }
-  // closed lips
-  if ('mbp'.includes(c)) return 1;
-  // big open
-  if (c === 'a') return 3;
-  // wide mouth
-  if ('eiy'.includes(c)) return 4;
-  // round mouth
-  if ('ouw'.includes(c)) return 5;
-  // default small open
-  return 2;
+const DESIGN_WIDTH = 1116;
+// The room background is authored 1500x2000 (a 3:4 box) pinned top-left; a
+// larger artboard leaves gray filler beyond it. Height 2000 with the 3:4
+// canvas yields exactly a 1500x2000 artboard, so the room fills edge-to-edge
+// AND the full koala + podium are in frame.
+const FULL_BODY_HEIGHT = 2000;
+
+/** The subset of the Rive instance we mutate for full-body framing. */
+interface RiveLayoutControls {
+  layout: Layout;
+  artboardWidth: number;
+  artboardHeight: number;
+  devicePixelRatioUsed: number;
 }
 
-/* ── Greeting detection ──────────────────────────────────────────────── */
+/**
+ * Performs the COMPLETE resize job: canvas buffer, devicePixelRatio, layout
+ * scale factor and artboard size, all from the wrapper's CSS box.
+ *
+ * We can't rely on the react runtime's own resize handler — it races with
+ * ours and can skip the canvas-buffer update when the stage shrinks (e.g.
+ * when the talking UI appears), leaving the artwork stuck in a corner of a
+ * stale buffer. Doing the whole job here is idempotent with the runtime's
+ * handler: whichever runs last computes identical values.
+ */
+function applyFullBodyLayout(
+  rive: RiveLayoutControls,
+  wrapper: HTMLElement
+): { w: number; h: number } | undefined {
+  const rect = wrapper.getBoundingClientRect();
+  if (!rect.width || !rect.height) return;
 
-const GREETING_WORDS = ['hi', 'hello', 'hey', "g'day", 'gday', 'welcome', 'crikey'];
+  const canvasEl = wrapper.querySelector('canvas');
+  if (!canvasEl) return;
 
-function containsGreeting(text: string): boolean {
-  const lower = text.toLowerCase();
-  return GREETING_WORDS.some((w) => {
-    const regex = new RegExp(`\\b${w}\\b`, 'i');
-    return regex.test(lower);
-  });
+  // Same clamp the react runtime applies to devicePixelRatio.
+  const dpr = Math.min(Math.max(1, window.devicePixelRatio || 1), 3);
+  const attrW = Math.round(rect.width * dpr);
+  const attrH = Math.round(rect.height * dpr);
+  if (canvasEl.width !== attrW || canvasEl.height !== attrH) {
+    canvasEl.width = attrW;
+    canvasEl.height = attrH;
+  }
+  rive.devicePixelRatioUsed = dpr;
+
+  const sf = Math.min(
+    rect.height / FULL_BODY_HEIGHT,
+    rect.width / (DESIGN_WIDTH + 40)
+  );
+  // The layout setter re-reads the canvas buffer size (resizeToCanvas), so
+  // it must come after the buffer update above.
+  rive.layout = new Layout({ fit: Fit.Layout, layoutScaleFactor: sf });
+  rive.artboardWidth = rect.width / sf;
+  rive.artboardHeight = rect.height / sf;
+  return { w: rect.width / sf, h: rect.height / sf };
+}
+
+/**
+ * Some scene animations carry layout keys that revert the artboard to its
+ * authored size mid-animation, cropping the koala. Re-assert our full-body
+ * size whenever it drifts (checked on every frame advance).
+ */
+function enforceArtboardSize(
+  rive: RiveLayoutControls,
+  target: { w: number; h: number }
+) {
+  if (!target.w || !target.h) return;
+  if (
+    Math.abs(rive.artboardWidth - target.w) > 1 ||
+    Math.abs(rive.artboardHeight - target.h) > 1
+  ) {
+    rive.artboardWidth = target.w;
+    rive.artboardHeight = target.h;
+  }
+}
+
+/* ── Viseme mapping ──────────────────────────────────────────────────────
+   The Mouth layer of the state machine switches mouths based on the `visme`
+   enum (note: the exported .riv keeps the misspelled property name `visme`).
+   The app only sets the enum string; Rive owns the actual mouth animations.
+
+   Enum values (from KOALA_RIVE_APP_HANDOFF.md):
+     smile → default friendly smile (idle / not speaking)
+     rest  → neutral resting mouth  (pauses / punctuation)
+     mbp   → closed lips (m, b, p)
+     ee    → wide E/I shape + most consonants (Preston-Blair "C")
+     ah    → open A shape
+     aa    → larger open vowel
+     oh    → round O shape
+     oo    → tight U/OO shape
+     fv    → F/V lower-lip shape
+     l     → L / tongue shape
+   ─────────────────────────────────────────────────────────────────────── */
+
+type Viseme = 'smile' | 'rest' | 'mbp' | 'ee' | 'ah' | 'aa' | 'oh' | 'oo' | 'fv' | 'l';
+
+const PAUSE_CHARS = new Set([' ', '.', ',', '!', '?', '\n', '\t', '-', ':', ';']);
+
+function charToViseme(char: string): Viseme {
+  const c = char.toLowerCase();
+
+  if (PAUSE_CHARS.has(c)) return 'rest';
+  if (c === 'm' || c === 'b' || c === 'p') return 'mbp';
+  if (c === 'f' || c === 'v') return 'fv';
+  if (c === 'l') return 'l';
+  if (c === 'a' || c === 'i') return 'ah';
+  if (c === 'e' || c === 'y') return 'ee';
+  if (c === 'o') return 'oh';
+  if (c === 'u' || c === 'w') return 'oo';
+  // most other consonants → neutral open shape
+  return 'ee';
 }
 
 /* ── Props ────────────────────────────────────────────────────────────── */
@@ -75,51 +162,76 @@ export default function KoalaMascot({
   className = '',
   style,
 }: KoalaMascotProps) {
-  const { rive, RiveComponent } = useRive({
-    src: '/koala_mascot.riv',
-    stateMachines: STATE_MACHINE_NAME,
-    autoplay: true,
-    autoBind: false,
-    layout: new Layout({
-      fit: Fit.Contain,
-      alignment: Alignment.Center,
-    }),
-  });
+  // ZOMBIE GUARD: React StrictMode double-runs the mount effect. useRive's
+  // first instance gets cleanup() mid-async-init, but the init completes
+  // anyway and its render loop keeps drawing to the canvas with a stale
+  // layout (the "artwork stuck in a corner" bug). Deferring the params until
+  // after mount settles means the instance is created in a normal,
+  // single-run effect pass — exactly one Rive instance ever exists.
+  const [mountSettled, setMountSettled] = useState(false);
+  useEffect(() => {
+    // Deferred a tick so StrictMode's synchronous mount/cleanup/mount cycle
+    // fully completes before the Rive instance is ever created.
+    const id = window.setTimeout(() => setMountSettled(true), 0);
+    return () => window.clearTimeout(id);
+  }, []);
+
+  const { rive, RiveComponent } = useRive(
+    mountSettled
+      ? {
+          src: '/koala_mascot_new.riv',
+          artboard: ARTBOARD_NAME,
+          stateMachines: STATE_MACHINE_NAME,
+          autoplay: true,
+          autoBind: false,
+          // layoutScaleFactor is corrected from the real canvas size once mounted.
+          layout: new Layout({
+            fit: Fit.Layout,
+            layoutScaleFactor: 0.22,
+          }),
+        }
+      : null,
+    {
+      // One mascot canvas doesn't need shared-context rendering; draw
+      // directly to the visible canvas.
+      useOffscreenRenderer: false,
+    }
+  );
 
   /* ── View Model binding ──────────────────────────────────────────── */
 
   const viewModel = useViewModel(rive);
   const viewModelInstance = useViewModelInstance(viewModel, { rive });
 
-  // IMPORTANT: is_speaking must stay FALSE when using mouth_index control.
-  // is_speaking enables the talk_loop which supersedes mouth_index.
-  // We bind it only to force it false and keep it that way.
-  const { setValue: setIsSpeaking } = useViewModelInstanceBoolean(
-    'is_speaking',
+  // Mouth shape (enum). App sets the string; the Mouth layer switches mouths.
+  const { setValue: setViseme } = useViewModelInstanceEnum(
+    'visme',
     viewModelInstance
   );
 
-  const { setValue: setMouthIndex } = useViewModelInstanceNumber(
-    'mouth_index',
+  // Kiosk mode: false → public attract loop, true → engaged idle.
+  const { setValue: setEngaged } = useViewModelInstanceBoolean(
+    'engaged',
     viewModelInstance
   );
 
   const { trigger: fireBlink } = useViewModelInstanceTrigger(
-    'blink_trigger',
+    'blink',
     viewModelInstance
   );
 
-  const { trigger: fireWave } = useViewModelInstanceTrigger(
-    'wave_trigger',
-    viewModelInstance
-  );
+  // NOTE: the `wave` and `tap` triggers are intentionally NOT wired. Their
+  // clips in the current .riv export carry layout keyframes that snap the
+  // whole scene (room shrinks/drops, koala jumps) — the "Koala-1 has
+  // animation keyframes" issue flagged in KOALA_RIVE_APP_HANDOFF.md. Once
+  // the designer removes those keys, bind them here and fire on greeting /
+  // tap. Until then, liveliness comes from EngagedIdle, blinks and mouth.
 
   /* ── Refs ────────────────────────────────────────────────────────── */
 
+  const wrapperRef = useRef<HTMLDivElement | null>(null);
   const mouthTimeoutRef = useRef<number | null>(null);
   const blinkTimeoutRef = useRef<number | null>(null);
-  const hasWavedRef = useRef(false);
-  const prevSpeakingRef = useRef(false);
 
   /* ── Cleanup helper ──────────────────────────────────────────────── */
 
@@ -130,15 +242,52 @@ export default function KoalaMascot({
     }
   }, []);
 
-  /* ── Force is_speaking = false always ────────────────────────────── */
+  /* ── Full-body framing: grow the artboard so the whole koala fits ── */
 
   useEffect(() => {
-    if (setIsSpeaking) {
-      setIsSpeaking(false);
-    }
-  }, [setIsSpeaking]);
+    if (!rive) return;
+    const wrapper = wrapperRef.current;
+    if (!wrapper) return;
 
-  /* ── Random blinks — natural 2-6s interval ───────────────────────── */
+    const target = { w: 0, h: 0 };
+    const apply = () => {
+      const t = applyFullBodyLayout(rive, wrapper);
+      if (t) {
+        target.w = t.w;
+        target.h = t.h;
+      }
+    };
+    const enforce = () => enforceArtboardSize(rive, target);
+
+    apply();
+    // Late kick: catch the stage settling after fonts/layout load.
+    const settleTimer = window.setTimeout(apply, 300);
+
+    const observer = new ResizeObserver(apply);
+    observer.observe(wrapper);
+    // ResizeObserver misses zoom/devicePixelRatio changes; window resize
+    // fires for those.
+    window.addEventListener('resize', apply);
+    // Pin the artboard size against animation-driven resets every frame.
+    rive.on(EventType.Advance, enforce);
+
+    return () => {
+      window.clearTimeout(settleTimer);
+      observer.disconnect();
+      window.removeEventListener('resize', apply);
+      rive.off(EventType.Advance, enforce);
+    };
+  }, [rive]);
+
+  /* ── Engaged idle: koala is front-and-centre during a session ─────── */
+
+  useEffect(() => {
+    if (setEngaged) {
+      setEngaged(true);
+    }
+  }, [setEngaged]);
+
+  /* ── Random blinks — natural interval, sparser while speaking ─────── */
 
   useEffect(() => {
     if (!fireBlink) return;
@@ -150,10 +299,13 @@ export default function KoalaMascot({
       const delay = minDelay + Math.random() * (maxDelay - minDelay);
 
       blinkTimeoutRef.current = window.setTimeout(() => {
-        fireBlink();
-        // Occasionally double-blink (20% chance) for natural feel
-        if (Math.random() < 0.2) {
-          setTimeout(() => fireBlink(), 180);
+        // Blink less often mid-speech so it doesn't fight the mouth (~35%).
+        if (!isSpeaking || Math.random() < 0.35) {
+          fireBlink();
+          // Occasionally double-blink (20% chance) for natural feel
+          if (Math.random() < 0.2) {
+            setTimeout(() => fireBlink(), 180);
+          }
         }
         scheduleBlink();
       }, delay);
@@ -174,56 +326,12 @@ export default function KoalaMascot({
     };
   }, [fireBlink, isSpeaking]);
 
-  /* ── Wave on initial load ────────────────────────────────────────── */
-
-  useEffect(() => {
-    if (fireWave && !hasWavedRef.current) {
-      hasWavedRef.current = true;
-      setTimeout(() => fireWave(), 1000);
-    }
-  }, [fireWave]);
-
-  /* ── Idle engagement: random waves to attract kids ───────────────── */
-
-  const idleWaveRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    if (!fireWave) return;
-
-    // Only run idle engagement when NOT speaking
-    if (isSpeaking) {
-      if (idleWaveRef.current !== null) {
-        window.clearTimeout(idleWaveRef.current);
-        idleWaveRef.current = null;
-      }
-      return;
-    }
-
-    const scheduleIdleWave = () => {
-      // Wave every 10-18 seconds while idle
-      const delay = 10000 + Math.random() * 8000;
-      idleWaveRef.current = window.setTimeout(() => {
-        fireWave();
-        scheduleIdleWave();
-      }, delay);
-    };
-
-    scheduleIdleWave();
-
-    return () => {
-      if (idleWaveRef.current !== null) {
-        window.clearTimeout(idleWaveRef.current);
-        idleWaveRef.current = null;
-      }
-    };
-  }, [fireWave, isSpeaking]);
-
   /* ── Idle engagement: playful mouth wiggles ──────────────────────── */
 
   const idleMouthRef = useRef<number | null>(null);
 
   useEffect(() => {
-    if (!setMouthIndex) return;
+    if (!setViseme) return;
 
     if (isSpeaking) {
       if (idleMouthRef.current !== null) {
@@ -234,20 +342,20 @@ export default function KoalaMascot({
     }
 
     const mouthWiggle = () => {
-      // Quick mouth movement sequence: rest → smile/open → rest
-      const sequences = [
-        [3, 0],           // quick "ah!" open then close
-        [4, 2, 0],        // wide → small → rest (like a little giggle)
-        [5, 0],           // round "ooh" → rest
-        [2, 4, 0],        // small → wide → rest (curious look)
-        [1, 3, 0],        // closed → open → rest (little yawn)
+      // Quick mouth movement sequence, always returning to a friendly smile
+      const sequences: Viseme[][] = [
+        ['ah', 'smile'],          // quick "ah!" open then close
+        ['ee', 'mbp', 'smile'],   // wide → closed → smile (little giggle)
+        ['oo', 'smile'],          // round "ooh" → smile
+        ['mbp', 'ee', 'smile'],   // closed → wide → smile (curious look)
+        ['aa', 'oh', 'smile'],    // big open → round → smile (little yawn)
       ];
       const seq = sequences[Math.floor(Math.random() * sequences.length)];
       let step = 0;
 
       const playStep = () => {
         if (step >= seq.length) return;
-        setMouthIndex(seq[step]);
+        setViseme(seq[step]);
         step++;
         setTimeout(playStep, 120 + Math.random() * 80);
       };
@@ -274,31 +382,17 @@ export default function KoalaMascot({
         idleMouthRef.current = null;
       }
     };
-  }, [setMouthIndex, isSpeaking]);
+  }, [setViseme, isSpeaking]);
 
-  /* ── Wave when greeting words detected in speech ─────────────────── */
-
-  useEffect(() => {
-    if (!fireWave) return;
-
-    // Only trigger wave on transition to speaking (not on every render)
-    if (isSpeaking && !prevSpeakingRef.current && speakingText) {
-      if (containsGreeting(speakingText)) {
-        setTimeout(() => fireWave(), 400);
-      }
-    }
-    prevSpeakingRef.current = isSpeaking;
-  }, [isSpeaking, speakingText, fireWave]);
-
-  /* ── Mouth animation — mouth_index ONLY (no talk_loop) ──────────── */
+  /* ── Mouth animation — drive the `visme` enum ────────────────────── */
 
   useEffect(() => {
-    if (!setMouthIndex) return;
+    if (!setViseme) return;
 
-    // Not speaking → rest position
+    // Not speaking → friendly resting smile
     if (!isSpeaking) {
       clearMouthTimeout();
-      setMouthIndex(0);
+      setViseme('smile');
       return;
     }
 
@@ -311,10 +405,11 @@ export default function KoalaMascot({
       const animateNextChar = () => {
         if (index >= chars.length) {
           clearMouthTimeout();
+          setViseme('smile');
           return;
         }
         const char = chars[index];
-        setMouthIndex(charToMouthIndex(char));
+        setViseme(charToViseme(char));
         index += 1;
 
         let nextDelay = baseSpeed;
@@ -327,15 +422,18 @@ export default function KoalaMascot({
       };
 
       animateNextChar();
-      return () => { clearMouthTimeout(); };
+      return () => {
+        clearMouthTimeout();
+        setViseme('smile');
+      };
     }
 
-    // Speaking without text → generic talking animation (audio playing but no transcript yet)
-    const TALK_SHAPES = [3, 4, 2, 5, 3, 2, 4, 0, 3, 2];
+    // Speaking without text → generic talking (audio playing, no transcript yet)
+    const TALK_SHAPES: Viseme[] = ['ah', 'ee', 'mbp', 'oh', 'ah', 'mbp', 'ee', 'rest', 'aa', 'mbp'];
     let step = 0;
 
     const animateGeneric = () => {
-      setMouthIndex(TALK_SHAPES[step % TALK_SHAPES.length]);
+      setViseme(TALK_SHAPES[step % TALK_SHAPES.length]);
       step += 1;
       mouthTimeoutRef.current = window.setTimeout(animateGeneric, 110 + Math.random() * 60);
     };
@@ -343,14 +441,14 @@ export default function KoalaMascot({
     animateGeneric();
     return () => {
       clearMouthTimeout();
-      setMouthIndex(0);
+      setViseme('smile');
     };
-  }, [isSpeaking, speakingText, setMouthIndex, clearMouthTimeout]);
+  }, [isSpeaking, speakingText, setViseme, clearMouthTimeout]);
 
   /* ── Render ──────────────────────────────────────────────────────── */
 
   return (
-    <div className={className} style={style}>
+    <div ref={wrapperRef} className={className} style={style}>
       <RiveComponent />
     </div>
   );

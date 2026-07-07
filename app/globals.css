@@ -233,6 +233,10 @@ body {
 
 .mascot-glow {
   position: absolute;
+  /* Centre the fixed-size glow in the stage so it pulses in place instead of
+     swinging around from a top-left static position. */
+  inset: 0;
+  margin: auto;
   width: 400px;
   height: 400px;
   border-radius: 50%;
@@ -259,8 +263,29 @@ body {
 }
 
 .mascot-canvas {
-  width: 100%;
+  /* Portrait stage: full-body koala in the tall red room.
+     flex: 0 0 auto lets aspect-ratio control the width (a stretched or
+     auto-basis flex item ignores it). */
+  flex: 0 0 auto;
   height: 100%;
+  aspect-ratio: 3 / 4;
+  max-width: 100%;
+  overflow: hidden;
+}
+
+/* Pin the Rive canvas (and its container div) to the wrapper. The runtime
+   sizes the canvas with inline styles; if a re-render or hot reload drops
+   them, the canvas would balloon to its pixel-buffer size — !important
+   beats inline styles and makes that impossible. */
+.mascot-canvas div {
+  width: 100% !important;
+  height: 100% !important;
+}
+
+.mascot-canvas canvas {
+  display: block;
+  width: 100% !important;
+  height: 100% !important;
 }
 
 .floating-voucher-code {
@@ -414,11 +439,16 @@ body {
    ══════════════════════════════════════════════════════════════════════════ */
 
 .thinking-container {
-  flex-shrink: 0;
+  /* Overlay — must not participate in the page column layout, otherwise
+     the mascot stage resizes and the koala jumps on every phase change. */
+  position: fixed;
+  bottom: 170px;
+  left: 0;
+  right: 0;
   display: flex;
   justify-content: center;
-  margin-bottom: 16px;
-  z-index: 10;
+  z-index: 40;
+  pointer-events: none;
 }
 
 .thinking-bubble {
@@ -1066,8 +1096,8 @@ body {
 }
 
 @keyframes glow-pulse {
-  0%, 100% { opacity: 0.6; transform: scale(1); }
-  50%      { opacity: 1; transform: scale(1.15); }
+  0%, 100% { opacity: 0.55; transform: scale(1); }
+  50%      { opacity: 0.85; transform: scale(1.06); }
 }
 
 @keyframes loading-pulse {
